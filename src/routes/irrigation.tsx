@@ -7,6 +7,122 @@ import { useTranslation } from "../contexts/LanguageContext";
 
 export const Route = createFileRoute("/irrigation")({ component: Irrigation });
 
+const KC_MAP: Record<string, Record<string, number>> = {
+  Tomato: { Seedling: 0.6, Vegetative: 0.8, Flowering: 1.15, Maturity: 0.8 },
+  Onion: { Seedling: 0.5, Vegetative: 0.7, "Bulb Development": 1.05, Maturity: 0.75 },
+  Paddy: { Seedling: 1.05, Vegetative: 1.2, Flowering: 1.2, Maturity: 0.9 },
+  Cotton: { Seedling: 0.35, Vegetative: 0.75, "Boll Development": 1.15, Maturity: 0.6 },
+};
+
+async function fetchPlanFromBrowser(
+  loc: string,
+  crop: string,
+  growthStage: string,
+  fieldSize: number
+) {
+  const cleanName = loc.split(",")[0].trim();
+  let lat = 13.13768;
+  let lon = 78.12999;
+  let matchedName = loc;
+
+  // Geocode: try Open-Meteo first, then Nominatim (for towns like Kamareddy)
+  try {
+    let geoRes = await fetch(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cleanName)}&count=1&language=en&format=json`
+    );
+    let geoData = geoRes.ok ? await geoRes.json() : {};
+    if (!geoData.results?.length && cleanName.toLowerCase().endsWith("y")) {
+      const altName = cleanName.slice(0, -1) + "i";
+      geoRes = await fetch(
+        `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(altName)}&count=1&language=en&format=json`
+      );
+      geoData = geoRes.ok ? await geoRes.json() : {};
+    }
+    if (geoData.results?.length) {
+      const r = geoData.results[0];
+      lat = r.latitude;
+      lon = r.longitude;
+      matchedName = `${r.name}, ${r.admin1 || r.country || ""}`;
+    } else {
+      const nomRes = await fetch(
+        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(loc.trim())}&format=json&limit=1`
+      );
+      if (nomRes.ok) {
+        const nomData = await nomRes.json();
+        if (nomData?.length) {
+          lat = parseFloat(nomData[0].lat);
+          lon = parseFloat(nomData[0].lon);
+          const parts = (nomData[0].display_name || "").split(",").map((p: string) => p.trim());
+          matchedName = parts.length >= 2 ? `${parts[0]}, ${parts[1]}` : nomData[0].name || loc;
+        }
+      }
+    }
+  } catch {
+    // Keep Kolar fallback coordinates
+  }
+
+  const wxRes = await fetch(
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&hourly=temperature_2m,relative_humidity_2m&timezone=auto&forecast_days=16`
+  );
+  if (!wxRes.ok) {
+    throw new Error(`Weather API failed (${wxRes.status})`);
+  }
+  const wx = await wxRes.json();
+  if (!wx?.daily || !wx?.hourly) {
+    throw new Error(wx?.reason || "Weather API failed");
+  }
+
+  const times: string[] = wx.daily.time || [];
+  const rainProbs: (number | null)[] = wx.daily.precipitation_probability_max || [];
+  const tMaxList: (number | null)[] = wx.daily.temperature_2m_max || [];
+  const tMinList: (number | null)[] = wx.daily.temperature_2m_min || [];
+
+  const forecast_15_days = [];
+  for (let i = 0; i < Math.min(15, times.length); i++) {
+    forecast_15_days.push({
+      date: times[i],
+      rain_prob: rainProbs[i] ?? 0,
+      t_max: Math.round(tMaxList[i] ?? 30),
+      t_min: Math.round(tMinList[i] ?? 20),
+    });
+  }
+  if (!forecast_15_days.length) {
+    throw new Error("Weather API returned empty forecast");
+  }
+
+  const tMax = forecast_15_days[0].t_max;
+  const tMin = forecast_15_days[0].t_min;
+  const refEt = Math.round((0.12 * tMax + 0.1 * (tMax - tMin) - 0.5) * 10) / 10;
+  const kc = KC_MAP[crop]?.[growthStage] ?? 1.0;
+  const cropEt = refEt * kc;
+  const tomorrowRainProb = forecast_15_days.length > 1 ? forecast_15_days[1].rain_prob : 0;
+  const effectiveRain = tomorrowRainProb > 50 ? Math.round(tomorrowRainProb * 0.15 * 10) / 10 : 0.0;
+  const netIrrigation = Math.max(0.0, cropEt - effectiveRain);
+  const totalWaterLitres = Math.round(netIrrigation * fieldSize * 4046.86);
+  const hasHeatwave = tMax >= 38 || refEt > 6.2;
+
+  const temps: (number | null)[] = wx.hourly.temperature_2m || [];
+  const morningTemps = temps.slice(5, 9).filter((v): v is number => v !== null);
+  const eveningTemps = temps.slice(17, 21).filter((v): v is number => v !== null);
+  let bestWateringTime = "06:00 AM - 08:00 AM (Early Morning)";
+  if (morningTemps.length && eveningTemps.length && Math.min(...eveningTemps) < Math.min(...morningTemps)) {
+    bestWateringTime = "05:00 PM - 07:00 PM (Late Evening)";
+  }
+
+  return {
+    location: matchedName,
+    ref_et: refEt,
+    kc,
+    crop_et: Math.round(cropEt * 100) / 100,
+    effective_rain: effectiveRain,
+    net_irrigation: Math.round(netIrrigation * 10) / 10,
+    total_water_litres: totalWaterLitres,
+    has_heatwave: hasHeatwave,
+    best_watering_time: bestWateringTime,
+    forecast_15_days,
+  };
+}
+
 function Irrigation() {
   const { t } = useTranslation();
   const [showAlert, setShowAlert] = useState(true);
@@ -45,23 +161,37 @@ function Irrigation() {
     setIsCalculating(true);
     try {
       const api_url = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
-      const res = await fetch(`${api_url}/irrigation/plan`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${localStorage.getItem("agrigpt_token")}`
-        },
-        body: JSON.stringify({
-          location: locInput,
-          crop: cropInput,
-          growth_stage: growthStageInput,
-          field_size: Number(fieldSizeInput)
-        })
-      });
+      let data;
 
-      if (!res.ok) throw new Error("Backend failed");
+      try {
+        const res = await fetch(`${api_url}/irrigation/plan`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${localStorage.getItem("agrigpt_token")}`
+          },
+          body: JSON.stringify({
+            location: locInput,
+            crop: cropInput,
+            growth_stage: growthStageInput,
+            field_size: Number(fieldSizeInput)
+          })
+        });
 
-      const data = await res.json();
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.detail || `Backend returned ${res.status}`);
+        }
+        data = await res.json();
+      } catch (backendErr) {
+        console.warn("Backend irrigation plan failed, using browser weather fallback:", backendErr);
+        data = await fetchPlanFromBrowser(
+          locInput,
+          cropInput,
+          growthStageInput,
+          Number(fieldSizeInput)
+        );
+      }
       
       setAppliedPlan({
         loc: data.location,
