@@ -103,7 +103,7 @@ async def startup_event():
     try:
         from chat.farming_agent import _get_groq_client
         _get_groq_client()
-        print("[AgriGPT] Groq client ready (llama-3.1-8b-instant).")
+        print("[AgriGPT] Groq client ready (openai/gpt-oss-120b).")
     except Exception as e:
         print(f"[AgriGPT] [WARNING] Groq warmup skipped: {e}")
 
@@ -128,7 +128,7 @@ def health():
         "device" : "cpu",
         "hf_space": os.getenv("HF_SPACE_URL", "https://ssuryapranav-agrimodel-disease.hf.space"),
         "llm": {
-            "text" : "Groq / llama-3.1-8b-instant",
+            "text" : "Groq / openai/gpt-oss-120b",
             "image": "Gemini / gemini-2.0-flash",
         },
     }

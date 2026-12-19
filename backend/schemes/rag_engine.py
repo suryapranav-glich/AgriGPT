@@ -17,7 +17,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-LLM_MODEL = "llama-3.1-8b-instant"
+LLM_MODEL = os.getenv("GROQ_SCHEMES_MODEL", "openai/gpt-oss-20b")
 
 _llm           = None
 _vector_db     = "none"
@@ -215,7 +215,7 @@ def ask(
     prompt = _get_prompt(language, context, enriched_q)
 
     # Call Groq (sync — safe because router uses asyncio.to_thread)
-    chat_completion = _llm.chat.completions.create(
+    kwargs = dict(
         model=LLM_MODEL,
         messages=[
             {
@@ -228,8 +228,11 @@ def ask(
             {"role": "user", "content": prompt},
         ],
         temperature=0.1,
-        max_tokens=800,
+        max_tokens=2048,
     )
+    if "gpt-oss" in LLM_MODEL:
+        kwargs["reasoning_effort"] = "low"
+    chat_completion = _llm.chat.completions.create(**kwargs)
 
     raw = chat_completion.choices[0].message.content.strip()
 

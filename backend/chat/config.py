@@ -567,7 +567,7 @@ class Settings(BaseSettings):
 
     # ── LLM ───────────────────────────────────────────────────────────────────
     groq_api_key:    str   = ""
-    groq_model:      str   = "llama-3.3-70b-versatile"   # ✅ upgraded model
+    groq_model:      str   = "openai/gpt-oss-120b"
     gemini_api_key:  str   = ""
     gemini_model:    str   = "gemini-2.0-flash"
     llm_temperature: float = 0.3
@@ -597,7 +597,7 @@ class Settings(BaseSettings):
 
     # ── RAG / retrieval ───────────────────────────────────────────────────────
     top_k_chunks:        int = 4
-    max_response_tokens: int = 1024
+    max_response_tokens: int = 2048
 
     # ── Conversation memory ───────────────────────────────────────────────────
     memory_max_turns:       int = 10

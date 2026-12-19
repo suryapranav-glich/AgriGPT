@@ -124,12 +124,15 @@ def _call_groq(
     messages.append({"role": "user", "content": user_prompt})
 
     try:
-        completion = client.chat.completions.create(
+        kwargs = dict(
             model       = settings.groq_model,
             messages    = messages,
             temperature = settings.llm_temperature,
             max_tokens  = settings.max_response_tokens,
         )
+        if "gpt-oss" in settings.groq_model:
+            kwargs["reasoning_effort"] = "low"
+        completion = client.chat.completions.create(**kwargs)
         return completion.choices[0].message.content.strip()
     except Exception as exc:
         logger.error("[Groq] API error: %s", exc)
