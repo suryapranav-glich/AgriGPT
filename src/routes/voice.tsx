@@ -23,6 +23,12 @@ interface VoiceResult {
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
+const SPEECH_LANG_MAP: Record<VoiceResult["detectedLang"], string> = {
+  en: "en-IN",
+  te: "te-IN",
+  hi: "hi-IN",
+};
+
 // Maps detected lang code → AgentType pill (best-effort guess; agent router sets real type)
 const LANG_AGENT_MAP: Record<string, AgentType> = {
   en: "market",
@@ -39,32 +45,79 @@ function Voice() {
 
   const { t, lang } = useTranslation();
 
-  // Refs for recording
+  // Refs for recording & playback
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef   = useRef<Blob[]>([]);
   const audioPlayerRef   = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef      = useRef<string | null>(null);
 
   // Fetch dynamic history from backend
   const [history, setHistory] = useState<{q: string, agent: AgentType, t: string}[]>([]);
   const [showAllHistory, setShowAllHistory] = useState(false);
 
-  useEffect(() => {
+  const stopPlayback = useCallback(() => {
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.pause();
+      audioPlayerRef.current.currentTime = 0;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
+
+  const speakWithBrowser = useCallback((text: string, detectedLang: VoiceResult["detectedLang"]) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window) || !text.trim()) {
+      setState("response");
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      const targetLang = SPEECH_LANG_MAP[detectedLang] || "en-IN";
+      utterance.lang = targetLang;
+      const voices = window.speechSynthesis.getVoices();
+      const matchingVoice =
+        voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith(detectedLang));
+      if (matchingVoice) utterance.voice = matchingVoice;
+      utterance.onend = () => setState("idle");
+      utterance.onerror = () => setState("response");
+      setState("playing");
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      setState("response");
+    }
+  }, []);
+
+  const fetchHistory = useCallback(() => {
+    const token = localStorage.getItem("agrigpt_token");
+    if (!token) return;
     fetch(`${API_BASE}/voice/history`, {
-      headers: { "Authorization": `Bearer ${localStorage.getItem("agrigpt_token")}` }
+      headers: { Authorization: `Bearer ${token}` },
     })
-    .then(res => res.json())
-    .then(data => {
-      if (data.history) {
-        // Format timestamps nicely if needed, or just use what backend sends
-        const formatted = data.history.map((h: any) => ({
-          ...h,
-          t: new Date(h.t).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})
-        }));
-        setHistory(formatted);
-      }
-    })
-    .catch(console.error);
-  }, [state]); // Refresh history when state changes (like after a new query completes)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.history) {
+          const formatted = data.history.map((h: any) => ({
+            ...h,
+            t: new Date(h.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          }));
+          setHistory(formatted);
+        }
+      })
+      .catch(console.error);
+  }, []);
+
+  useEffect(() => {
+    fetchHistory();
+    return () => {
+      stopPlayback();
+    };
+  }, [fetchHistory, stopPlayback]);
 
   const currentLangNative =
     LANGUAGES.find((l) => l.code === lang)?.native || "English";
@@ -72,21 +125,47 @@ function Voice() {
   // ─── Send audio blob to /voice/process ──────────────────────────────────
   const processAudio = useCallback(async (mimeType: string, lat: string, lng: string) => {
     try {
-      const blob     = new Blob(audioChunksRef.current, { type: mimeType });
+      const blob = new Blob(audioChunksRef.current, { type: mimeType });
+      if (blob.size === 0) {
+        throw new Error("No audio recorded. Please speak clearly and try again.");
+      }
+      const ext = mimeType.includes("ogg") ? "ogg" : mimeType.includes("mp4") ? "m4a" : "webm";
       const formData = new FormData();
-      formData.append("audio", blob, "recording.webm");
+      formData.append("audio", blob, `recording.${ext}`);
       if (lat) formData.append("lat", lat);
       if (lng) formData.append("lng", lng);
 
+      const token = localStorage.getItem("agrigpt_token");
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
       const res = await fetch(`${API_BASE}/voice/process`, {
         method: "POST",
-        headers: { "Authorization": `Bearer ${localStorage.getItem("agrigpt_token")}` },
-        body:   formData,
+        headers,
+        body: formData,
       });
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error((err as any).detail || "Server error");
+        const rawDetail = String((err as any).detail || "");
+        if (res.status === 429 || rawDetail.includes("429") || /too many requests/i.test(rawDetail)) {
+          throw new Error("Voice service is temporarily busy (rate limit). Please wait a few seconds and try again.");
+        }
+        throw new Error(rawDetail || "Server error");
+      }
+
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        const data = await res.json();
+        const txText = data.transcript || "";
+        const detectedLang = (data.detected_language || "en") as VoiceResult["detectedLang"];
+        const agentReply = data.agent_reply || "";
+
+        setResult({ transcript: txText, agentReply, detectedLang });
+        setState("response");
+        fetchHistory();
+        speakWithBrowser(agentReply, detectedLang);
+        return;
       }
 
       // Metadata comes back in response headers
@@ -96,20 +175,30 @@ function Voice() {
 
       setResult({ transcript: txText, agentReply, detectedLang });
       setState("response");
+      fetchHistory();
 
-      // Play the returned MP3
+      // Play the returned MP3 (with browser TTS fallback if playback fails)
+      stopPlayback();
       const audioBlobUrl = URL.createObjectURL(await res.blob());
+      audioUrlRef.current = audioBlobUrl;
       if (audioPlayerRef.current) {
         audioPlayerRef.current.src = audioBlobUrl;
         audioPlayerRef.current.onended = () => setState("idle");
-        audioPlayerRef.current.play();
-        setState("playing");
+        audioPlayerRef.current.onerror = () => speakWithBrowser(agentReply, detectedLang);
+        try {
+          await audioPlayerRef.current.play();
+          setState("playing");
+        } catch {
+          speakWithBrowser(agentReply, detectedLang);
+        }
+      } else {
+        speakWithBrowser(agentReply, detectedLang);
       }
     } catch (err: any) {
       setErrorMsg(err.message || "Something went wrong. Please try again.");
       setState("error");
     }
-  }, []);
+  }, [fetchHistory, speakWithBrowser, stopPlayback]);
 
   // ─── Stop recording → triggers processAudio ─────────────────────────────
   const stopRecording = useCallback(() => {
@@ -121,6 +210,7 @@ function Voice() {
 
   // ─── Start recording ────────────────────────────────────────────────────
   const startRecording = useCallback(async () => {
+    stopPlayback();
     setErrorMsg("");
     setResult(null);
 
@@ -140,9 +230,14 @@ function Voice() {
       const stream   = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
-        : "audio/webm";
+        : MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "";
 
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const resolvedMime = recorder.mimeType || mimeType || "audio/webm";
       audioChunksRef.current = [];
 
       recorder.ondataavailable = (e) => {
@@ -151,7 +246,7 @@ function Voice() {
 
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop()); // release mic
-        processAudio(mimeType, lat, lng);
+        processAudio(resolvedMime, lat, lng);
       };
 
       recorder.start(250); // collect chunks every 250 ms
@@ -161,7 +256,7 @@ function Voice() {
       setErrorMsg("Microphone access denied. Please allow microphone permissions.");
       setState("error");
     }
-  }, [processAudio]);
+  }, [processAudio, stopPlayback]);
 
   // ─── Mic button click handler ────────────────────────────────────────────
   const handleMicClick = () => {
