@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -43,6 +45,21 @@ EXT_TO_MIME = {
     ".aac": "audio/aac",
 }
 
+MIME_TO_EXT = {
+    "audio/webm": ".webm",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/mp3": ".mp3",
+    "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+}
+
 # Per-model / per-provider cooldowns (key -> unix timestamp when usable again)
 _COOLDOWNS: dict[str, float] = {}
 RATE_LIMIT_COOLDOWN_SEC = 60.0
@@ -51,6 +68,18 @@ _gemini_configured_key: Optional[str] = None
 
 class VoiceRateLimitError(RuntimeError):
     """Raised when upstream STT/LLM/TTS providers return HTTP 429 / quota errors."""
+
+
+class VoiceInvalidAudioError(RuntimeError):
+    """Raised when upstream STT rejects the recording as empty/corrupt/unsupported."""
+
+
+def _is_invalid_media_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("invalid_media_file", "could not process file", "is it a valid media file", "unsupported audio")
+    )
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -100,10 +129,40 @@ def _get_gemini_models() -> list[str]:
 def _normalize_mime_type(audio_file_path: str, content_type: Optional[str] = None) -> str:
     if content_type:
         base = content_type.split(";", 1)[0].strip().lower()
+        if base in ("audio/x-wav", "audio/wave"):
+            return "audio/wav"
+        if base in ("audio/m4a", "audio/x-m4a"):
+            return "audio/mp4"
         if base.startswith("audio/") or base == "video/webm":
             return "audio/webm" if base == "video/webm" else base
     ext = Path(audio_file_path).suffix.lower()
     return EXT_TO_MIME.get(ext, "audio/webm")
+
+
+def _convert_to_wav_if_possible(audio_file_path: str) -> Optional[str]:
+    """Convert audio to 16kHz mono PCM WAV using ffmpeg if installed."""
+    if not shutil.which("ffmpeg"):
+        return None
+    fd, wav_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", audio_file_path, "-ar", "16000", "-ac", "1", "-f", "wav", wav_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        if os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
+            return wav_path
+    except Exception as exc:
+        logger.warning("ffmpeg conversion failed: %s", exc)
+    try:
+        if os.path.exists(wav_path):
+            os.remove(wav_path)
+    except OSError:
+        pass
+    return None
 
 
 def _normalize_lang(raw_lang: Optional[str]) -> str:
@@ -176,16 +235,57 @@ def _get_groq_client():
     return Groq(api_key=api_key)
 
 
-def _transcribe_with_groq_sync(audio_file_path: str) -> dict:
+def _transcribe_with_groq_sync(audio_file_path: str, content_type: Optional[str] = None) -> dict:
     client = _get_groq_client()
     if client is None:
         raise RuntimeError("GROQ_API_KEY not configured")
+
+    mime_type = _normalize_mime_type(audio_file_path, content_type)
+    ext = MIME_TO_EXT.get(mime_type, Path(audio_file_path).suffix.lower() or ".webm")
+    filename = f"recording{ext}"
+
     with open(audio_file_path, "rb") as f:
+        audio_bytes = f.read()
+
+    if len(audio_bytes) < 100:
+        raise VoiceInvalidAudioError("Recording was too short or empty. Please speak clearly and try again.")
+
+    try:
         result = client.audio.transcriptions.create(
-            file=(Path(audio_file_path).name or "recording.webm", f.read()),
+            file=(filename, audio_bytes, mime_type),
             model="whisper-large-v3-turbo",
             response_format="verbose_json",
         )
+    except Exception as exc:
+        if not _is_invalid_media_error(exc):
+            raise
+        logger.warning("Groq rejected audio (%s, %d bytes, %s): %s", filename, len(audio_bytes), mime_type, exc)
+        wav_path = _convert_to_wav_if_possible(audio_file_path)
+        if not wav_path:
+            raise VoiceInvalidAudioError(
+                "Could not process the audio recording. Please speak clearly for at least 1-2 seconds and try again."
+            ) from exc
+        try:
+            with open(wav_path, "rb") as wf:
+                wav_bytes = wf.read()
+            result = client.audio.transcriptions.create(
+                file=("recording.wav", wav_bytes, "audio/wav"),
+                model="whisper-large-v3-turbo",
+                response_format="verbose_json",
+            )
+        except Exception as retry_exc:
+            if _is_invalid_media_error(retry_exc):
+                raise VoiceInvalidAudioError(
+                    "Could not process the audio recording. Please speak clearly for at least 1-2 seconds and try again."
+                ) from retry_exc
+            raise
+        finally:
+            try:
+                if os.path.exists(wav_path):
+                    os.remove(wav_path)
+            except OSError:
+                pass
+
     text = (getattr(result, "text", "") or "").strip()
     raw_lang = getattr(result, "language", "en")
     lang_code = _normalize_lang(raw_lang)
@@ -301,9 +401,15 @@ async def transcribe_audio(audio_file_path: str, content_type: Optional[str] = N
         logger.warning("Gemini transcription failed, attempting Groq fallback: %s", gemini_err)
         if os.getenv("GROQ_API_KEY", "").strip():
             try:
-                return await asyncio.to_thread(_transcribe_with_groq_sync, audio_file_path)
+                return await asyncio.to_thread(_transcribe_with_groq_sync, audio_file_path, content_type)
+            except VoiceInvalidAudioError:
+                raise
             except Exception as groq_err:
                 logger.error("Groq transcription fallback failed: %s", groq_err)
+                if _is_invalid_media_error(groq_err):
+                    raise VoiceInvalidAudioError(
+                        "Could not process the audio recording. Please speak clearly for at least 1-2 seconds and try again."
+                    ) from groq_err
                 if _is_rate_limit_error(groq_err) or isinstance(gemini_err, VoiceRateLimitError):
                     raise VoiceRateLimitError(
                         "Voice transcription rate limit reached (429). Please wait a few seconds and try again."
@@ -372,7 +478,7 @@ async def process_voice_turn(
         logger.warning("Single-call Gemini voice turn failed, attempting Groq fallback: %s", gemini_err)
         if os.getenv("GROQ_API_KEY", "").strip():
             try:
-                tx = await asyncio.to_thread(_transcribe_with_groq_sync, audio_file_path)
+                tx = await asyncio.to_thread(_transcribe_with_groq_sync, audio_file_path, content_type)
                 text = tx["text"]
                 lang_code = tx["detected_language"]
                 if not text:
@@ -389,8 +495,14 @@ async def process_voice_turn(
                     "language_name": SUPPORTED_LANGUAGES[lang_code],
                     "reply": reply,
                 }
+            except VoiceInvalidAudioError:
+                raise
             except Exception as groq_err:
                 logger.error("Groq voice turn fallback failed: %s", groq_err)
+                if _is_invalid_media_error(groq_err):
+                    raise VoiceInvalidAudioError(
+                        "Could not process the audio recording. Please speak clearly for at least 1-2 seconds and try again."
+                    ) from groq_err
                 if _is_rate_limit_error(groq_err) or isinstance(gemini_err, VoiceRateLimitError):
                     raise VoiceRateLimitError(
                         "Voice AI rate limit reached (429). Please wait a few seconds and try again."

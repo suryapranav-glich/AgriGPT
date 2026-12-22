@@ -12,6 +12,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from agents.voice_agent import (
+    MIME_TO_EXT,
+    VoiceInvalidAudioError,
     VoiceRateLimitError,
     process_voice_turn,
     synthesize_speech,
@@ -47,8 +49,9 @@ class TTSRequest(BaseModel):
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
 def _save_upload(audio: UploadFile) -> str:
-    """Save uploaded audio to a temp file; return its path."""
-    suffix = Path(audio.filename).suffix if audio.filename else ".webm"
+    """Save uploaded audio to a temp file using an extension matching its content type."""
+    base_ct = (audio.content_type or "").split(";", 1)[0].strip().lower()
+    suffix = MIME_TO_EXT.get(base_ct) or (Path(audio.filename).suffix.lower() if audio.filename else "") or ".webm"
     fd, path = tempfile.mkstemp(suffix=suffix)
     with os.fdopen(fd, "wb") as f:
         shutil.copyfileobj(audio.file, f)
@@ -78,8 +81,13 @@ async def transcribe_voice(audio: UploadFile = File(...)):
     """
     tmp_path = _save_upload(audio)
     try:
-        if os.path.getsize(tmp_path) < 100:
-            raise HTTPException(status_code=422, detail="Recording was empty — please speak clearly and try again.")
+        size = os.path.getsize(tmp_path)
+        logger.info("Voice transcribe upload: filename=%r content_type=%r bytes=%d", audio.filename, audio.content_type, size)
+        if size < 512:
+            raise HTTPException(
+                status_code=422,
+                detail="Recording was too short or empty — please speak clearly for at least 1 second and try again.",
+            )
         result = await transcribe_audio(tmp_path, content_type=audio.content_type)
         return {
             "success":           True,
@@ -89,6 +97,8 @@ async def transcribe_voice(audio: UploadFile = File(...)):
         }
     except HTTPException:
         raise
+    except VoiceInvalidAudioError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except VoiceRateLimitError as e:
         raise HTTPException(status_code=429, detail=str(e))
     except Exception as e:
@@ -140,8 +150,13 @@ async def process_voice_query(
     """
     tmp_path = _save_upload(audio)
     try:
-        if os.path.getsize(tmp_path) < 100:
-            raise HTTPException(status_code=422, detail="Recording was empty — please speak clearly and try again.")
+        size = os.path.getsize(tmp_path)
+        logger.info("Voice process upload: filename=%r content_type=%r bytes=%d", audio.filename, audio.content_type, size)
+        if size < 512:
+            raise HTTPException(
+                status_code=422,
+                detail="Recording was too short or empty — please speak clearly for at least 1 second and try again.",
+            )
 
         # ── 1. Speech → Text + Agricultural Reply (single API call) ───────
         turn = await process_voice_turn(
@@ -224,6 +239,8 @@ async def process_voice_query(
         )
     except HTTPException:
         raise
+    except VoiceInvalidAudioError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except VoiceRateLimitError as e:
         raise HTTPException(status_code=429, detail=str(e))
     except Exception as e:

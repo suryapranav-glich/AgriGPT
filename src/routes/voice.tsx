@@ -36,6 +36,66 @@ const LANG_AGENT_MAP: Record<string, AgentType> = {
   hi: "market",
 };
 
+const TARGET_SAMPLE_RATE = 16000;
+
+/** Write an AudioBuffer's first channel as 16-bit PCM RIFF WAV */
+function audioBufferToWav(buffer: AudioBuffer): Blob {
+  const numSamples = buffer.length;
+  const channelData = buffer.getChannelData(0);
+  const arrayBuffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(arrayBuffer);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, buffer.sampleRate, true);
+  view.setUint32(28, buffer.sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeStr(36, "data");
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++, offset += 2) {
+    const sample = Math.max(-1, Math.min(1, channelData[i]));
+    view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return new Blob([arrayBuffer], { type: "audio/wav" });
+}
+
+/** Convert MediaRecorder blob (WebM/MP4/OGG) to clean 16kHz mono WAV for Groq Whisper & Gemini */
+async function convertBlobToWav(inputBlob: Blob): Promise<Blob | null> {
+  if (typeof window === "undefined") return null;
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  const ctx = new AudioCtx();
+  try {
+    const arrayBuffer = await inputBlob.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(arrayBuffer);
+    if (!decoded.duration || decoded.duration <= 0) return null;
+    const targetLength = Math.max(1, Math.ceil(decoded.duration * TARGET_SAMPLE_RATE));
+    const offline = new OfflineAudioContext(1, targetLength, TARGET_SAMPLE_RATE);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start(0);
+    const rendered = await offline.startRendering();
+    return audioBufferToWav(rendered);
+  } catch {
+    return null;
+  } finally {
+    ctx.close().catch(() => {});
+  }
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 function Voice() {
@@ -50,6 +110,7 @@ function Voice() {
   const audioChunksRef   = useRef<Blob[]>([]);
   const audioPlayerRef   = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef      = useRef<string | null>(null);
+  const recordingStartRef = useRef<number>(0);
 
   // Fetch dynamic history from backend
   const [history, setHistory] = useState<{q: string, agent: AgentType, t: string}[]>([]);
@@ -125,13 +186,29 @@ function Voice() {
   // ─── Send audio blob to /voice/process ──────────────────────────────────
   const processAudio = useCallback(async (mimeType: string, lat: string, lng: string) => {
     try {
-      const blob = new Blob(audioChunksRef.current, { type: mimeType });
-      if (blob.size === 0) {
-        throw new Error("No audio recorded. Please speak clearly and try again.");
+      const durationMs = Date.now() - recordingStartRef.current;
+      const baseMime = mimeType.split(";", 1)[0].trim().toLowerCase() || "audio/webm";
+      const rawBlob = new Blob(audioChunksRef.current, { type: baseMime });
+
+      if (rawBlob.size < 512 || (recordingStartRef.current > 0 && durationMs < 400)) {
+        throw new Error("Recording was too short. Tap the mic, speak for at least 1 second, then tap stop.");
       }
-      const ext = mimeType.includes("ogg") ? "ogg" : mimeType.includes("mp4") ? "m4a" : "webm";
+
+      // Convert WebM/MP4/OGG to clean 16kHz mono PCM WAV so Groq Whisper never rejects container headers
+      const wavBlob = await convertBlobToWav(rawBlob);
+      const uploadBlob = wavBlob ?? rawBlob;
+      const ext = wavBlob
+        ? "wav"
+        : baseMime.includes("ogg")
+        ? "ogg"
+        : baseMime.includes("mp4") || baseMime.includes("m4a")
+        ? "m4a"
+        : baseMime.includes("wav")
+        ? "wav"
+        : "webm";
+
       const formData = new FormData();
-      formData.append("audio", blob, `recording.${ext}`);
+      formData.append("audio", uploadBlob, `recording.${ext}`);
       if (lat) formData.append("lat", lat);
       if (lng) formData.append("lng", lng);
 
@@ -150,6 +227,9 @@ function Voice() {
         const rawDetail = String((err as any).detail || "");
         if (res.status === 429 || rawDetail.includes("429") || /too many requests/i.test(rawDetail)) {
           throw new Error("Voice service is temporarily busy (rate limit). Please wait a few seconds and try again.");
+        }
+        if (/invalid_media_file|could not process file/i.test(rawDetail)) {
+          throw new Error("Could not process the audio recording. Please speak clearly for at least 1-2 seconds and try again.");
         }
         throw new Error(rawDetail || "Server error");
       }
@@ -249,7 +329,8 @@ function Voice() {
         processAudio(resolvedMime, lat, lng);
       };
 
-      recorder.start(250); // collect chunks every 250 ms
+      recorder.start(); // single complete media container (no fragmented timeslice chunks)
+      recordingStartRef.current = Date.now();
       mediaRecorderRef.current = recorder;
       setState("listening");
     } catch {
